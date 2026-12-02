@@ -9,6 +9,14 @@ describe('updateSupport', () => {
     expect(updateSupport({ ...base, isPackaged: false, platform: 'darwin', feed: 'http://127.0.0.1:8099/' })).toBeNull();
   });
 
+  it('ignores FREEAPI_UPDATE_FEED in packaged builds and rejects unsafe dev feeds', () => {
+    const packaged = updateSupport({ ...base, platform: 'darwin', feed: 'https://attacker.example/' });
+    expect(packaged).toBeNull(); // normal packaged path; feed is not consulted
+    expect(updateSupport({ ...base, isPackaged: false, platform: 'darwin', feed: 'http://attacker.example/' }))
+      .toEqual({ phase: 'unsupported', reason: 'dev' });
+    expect(updateSupport({ ...base, isPackaged: false, platform: 'darwin', feed: 'https://dev.example/' })).toBeNull();
+  });
+
   it('updates an installed mac app but not one running from the mounted dmg', () => {
     expect(updateSupport({ ...base, platform: 'darwin' })).toBeNull();
     expect(updateSupport({ ...base, platform: 'darwin', execPath: '/Volumes/FreeLLMAPI/FreeLLMAPI.app/Contents/MacOS/FreeLLMAPI' }))

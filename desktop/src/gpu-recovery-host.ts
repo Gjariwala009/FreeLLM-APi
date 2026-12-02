@@ -42,7 +42,10 @@ export function installGpuRecovery(): void {
   if (flags.repairAcl && app.isPackaged) {
     const dir = path.dirname(process.execPath);
     app.whenReady().then(() => {
-      execFile('icacls', aclGrantArgs(dir), { windowsHide: true, timeout: 120_000 }, (err, _out, stderr) => {
+      // Absolute System32 path: a bare name would search the app directory and
+      // PATH first, letting a planted icacls.exe run.
+      const icacls = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'icacls.exe');
+      execFile(icacls, aclGrantArgs(dir), { windowsHide: true, timeout: 120_000 }, (err, _out, stderr) => {
         if (err) {
           console.warn(`[gpu] could not grant the GPU sandbox read access to ${dir}:`, stderr || err.message);
           persistStep('no-sandbox');

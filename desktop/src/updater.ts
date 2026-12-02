@@ -133,7 +133,7 @@ export function initUpdater(options: UpdaterHooks): void {
     return;
   }
 
-  if (process.env.FREEAPI_UPDATE_FEED) {
+  if (!app.isPackaged && process.env.FREEAPI_UPDATE_FEED) {
     autoUpdater.forceDevUpdateConfig = true;
     autoUpdater.setFeedURL({ provider: 'generic', url: process.env.FREEAPI_UPDATE_FEED });
   }
