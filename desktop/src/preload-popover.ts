@@ -9,5 +9,9 @@ contextBridge.exposeInMainWorld('freeapi', {
   copyApiKey: () => ipcRenderer.invoke('freeapi:copy-api-key'),
   setLoginItem: (open: boolean) => ipcRenderer.invoke('freeapi:set-login-item', open),
   quit: () => ipcRenderer.invoke('freeapi:quit'),
-  onRefresh: (cb: () => void) => ipcRenderer.on('freeapi:refresh', cb),
+  onRefresh: (cb: () => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('freeapi:refresh', handler);
+    return () => { ipcRenderer.removeListener('freeapi:refresh', handler); };
+  },
 });

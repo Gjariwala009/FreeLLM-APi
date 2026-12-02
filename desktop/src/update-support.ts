@@ -14,6 +14,17 @@ export type UpdateState =
   /** `during` says which step failed, so the UI can word it ("could not check" vs "could not install"). */
   | { phase: 'error'; during: 'check' | 'download' | 'install'; message: string };
 
+/** A dev feed must be https, or http on loopback only. */
+export function isSafeFeedUrl(feed: string): boolean {
+  try {
+    const u = new URL(feed);
+    if (u.protocol === 'https:') return true;
+    return u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Whether this copy of the app can replace itself. Only an installed build
  * can: the Windows NSIS install (it ships an uninstaller next to the exe; the
@@ -28,8 +39,9 @@ export function updateSupport(
   exists: (file: string) => boolean = fs.existsSync,
 ): UpdateState | null {
   if (env.windowsStore) return { phase: 'unsupported', reason: 'store' };
-  if (!env.isPackaged && !env.feed) return { phase: 'unsupported', reason: 'dev' };
-  if (env.feed) return null;
+  // A custom feed is a development-only override: honouring it in a packaged
+  // build would let anyone who can set an env var redirect updates elsewhere.
+  if (!env.isPackaged) return env.feed && isSafeFeedUrl(env.feed) ? null : { phase: 'unsupported', reason: 'dev' };
   if (env.platform === 'darwin') {
     return env.execPath.startsWith('/Volumes/') ? { phase: 'unsupported', reason: 'package' } : null;
   }
