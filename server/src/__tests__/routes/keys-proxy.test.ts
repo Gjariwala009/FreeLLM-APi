@@ -179,6 +179,17 @@ describe('Keys API — per-key proxy override (#590)', () => {
       const patch = await request(app, 'PATCH', `/api/keys/${id}`, { proxyUrl: 'http://proxy:8080' });
       expect(patch.status).toBe(200);
     });
+
+    it('rejects cloud metadata and link-local per-key proxy URLs on POST and PATCH', async () => {
+      const post = await request(app, 'POST', '/api/keys', {
+        platform: 'groq', key: 'sk-groq-meta', proxyUrl: 'http://169.254.169.254:80',
+      });
+      expect(post.status).toBe(400);
+
+      const id = insertKey();
+      const patch = await request(app, 'PATCH', `/api/keys/${id}`, { proxyUrl: 'socks5://169.254.1.2:1080' });
+      expect(patch.status).toBe(400);
+    });
   });
 
   describe('GET /api/keys', () => {

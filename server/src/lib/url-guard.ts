@@ -288,3 +288,22 @@ export async function assertProviderUrlAllowed(rawUrl: string): Promise<void> {
     throw new Error(`Custom provider URL blocked: ${verdict.reason}`);
   }
 }
+
+/**
+ * Assess whether a global or per-key proxy URL (http, https, socks4/4a/5/5h)
+ * targets a safe host/IP. Cloud metadata and link-local ranges are always
+ * rejected; loopback and private LAN ranges are rejected when
+ * FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS is enabled.
+ */
+export async function assessProxyUrl(rawUrl: string, opts: AssessOptions = {}): Promise<UrlAssessment> {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { allowed: true };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { allowed: false, reason: 'not a valid proxy URL' };
+  }
+  if (!parsed.hostname) return { allowed: false, reason: 'proxy URL is missing a hostname' };
+  return assessProviderUrl(`http://${parsed.hostname}/`, opts);
+}

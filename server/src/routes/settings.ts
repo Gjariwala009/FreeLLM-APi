@@ -2,6 +2,7 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { getUnifiedApiKey, regenerateUnifiedKey, getSetting, setSetting, getDb } from '../db/index.js';
 import { applyProxyUrl, applyProxyMode, applyProxyEnabled, applyProxyBypass, applyFetchRelayToken, encodeFetchRelayToken, isProxyActive, getProxyUrl, getProxyMode, getFetchRelayToken, isProxyEnabled, getProxyBypassPlatforms, probeProxyUrl, fetchRelayUrlError, DEFAULT_PROXY_PROBE_TARGET, PROXY_MODES, PROXY_SCHEMES } from '../lib/proxy.js';
+import { assessProxyUrl } from '../lib/url-guard.js';
 import { getProvider } from '../providers/index.js';
 import type { Platform } from '@freellmapi/shared/types.js';
 import type { ProxyMode } from '@freellmapi/shared/types.js';
@@ -570,8 +571,19 @@ function proxyUrlError(proxyUrl: string, proxyMode: ProxyMode): string | undefin
   return undefined;
 }
 
+function sameRelayEndpoint(draftUrl: string, savedUrl: string): boolean {
+  if (!savedUrl) return false;
+  try {
+    const draft = new URL(draftUrl);
+    const saved = new URL(savedUrl);
+    return draft.origin === saved.origin && draft.pathname.replace(/\/+$/, '') === saved.pathname.replace(/\/+$/, '');
+  } catch {
+    return false;
+  }
+}
+
 // Set the proxy settings. Accepts partial updates.
-settingsRouter.put('/proxy', (req: Request, res: Response) => {
+settingsRouter.put('/proxy', async (req: Request, res: Response) => {
   const { proxyUrl, proxyMode, fetchRelayToken, enabled, bypassPlatforms } = req.body as {
     proxyUrl?: string;
     proxyMode?: ProxyMode;
@@ -598,6 +610,13 @@ settingsRouter.put('/proxy', (req: Request, res: Response) => {
     if (urlError) {
       res.status(400).json({ error: { message: urlError, type: 'invalid_request_error' } });
       return;
+    }
+    if (nextUrl) {
+      const verdict = await assessProxyUrl(nextUrl, { allowUnresolved: true });
+      if (!verdict.allowed) {
+        res.status(400).json({ error: { message: `Proxy URL blocked: ${verdict.reason}`, type: 'invalid_request_error' } });
+        return;
+      }
     }
   }
 
@@ -700,18 +719,30 @@ settingsRouter.post('/proxy/test', async (req: Request, res: Response) => {
     return;
   }
   const mode = proxyMode ?? getProxyMode();
-  const url = (proxyUrl ?? '').trim() || getProxyUrl();
+  const trimmedDraft = (proxyUrl ?? '').trim();
+  const url = trimmedDraft || getProxyUrl();
   const urlError = proxyUrlError(url, mode);
   if (urlError) {
     res.status(400).json({ error: { message: urlError, type: 'invalid_request_error' } });
     return;
   }
+  if (url) {
+    const verdict = await assessProxyUrl(url, { allowUnresolved: true });
+    if (!verdict.allowed) {
+      res.status(400).json({ error: { message: `Proxy URL blocked: ${verdict.reason}`, type: 'invalid_request_error' } });
+      return;
+    }
+  }
+  // Never transmit the saved/env FETCH_RELAY_TOKEN to an unsaved draft URL:
+  // only reuse the stored token when probing the saved relay endpoint itself.
+  const canReuseStoredToken = !trimmedDraft || sameRelayEndpoint(trimmedDraft, getProxyUrl());
+  const effectiveRelayToken = typeof fetchRelayToken === 'string' && fetchRelayToken.trim()
+    ? fetchRelayToken.trim()
+    : (canReuseStoredToken ? getFetchRelayToken() : '');
   const result = await probeProxyUrl(proxyUrl, {
     targetUrl: proxyProbeTarget(),
     mode,
-    relayToken: typeof fetchRelayToken === 'string' && fetchRelayToken.trim()
-      ? fetchRelayToken.trim()
-      : getFetchRelayToken(),
+    relayToken: effectiveRelayToken,
   });
   res.json(result);
 });
