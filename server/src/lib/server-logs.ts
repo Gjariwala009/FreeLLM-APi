@@ -79,6 +79,16 @@ const PERSIST_WINDOW_MS = 1000;
  */
 const NOISE_RE = /\b(?:GET|HEAD)\s+\/api\/(?:logs|ping)\b/i;
 
+/**
+ * One-time operator recovery/bootstrap codes printed to stdout (and desktop's
+ * local file sink) must NEVER be readable over HTTP via GET /api/logs, or any
+ * stolen dashboard session can trigger POST /api/auth/forgot-password, read the
+ * reset code from /api/logs, reset the account password, and bypass re-auth on
+ * key reveal/export. Redact them at ingest into the server-log store while
+ * leaving real stdout untouched.
+ */
+const OPERATOR_ONLY_CODE_RE = /(\b(?:Password-reset|First-run setup)\s+code:\s*)(?!\[redacted)[A-Za-z0-9_-]+/gi;
+
 export interface ServerLogMeta {
   provider?: string;
   model?: string;
@@ -185,7 +195,8 @@ export interface RecordLogOptions extends ServerLogMeta {
  * Returns the stored entry, or null when the line was filtered out.
  */
 export function recordLogEntry(options: RecordLogOptions): ServerLogEntry | null {
-  const message = truncate(options.message);
+  const sanitized = options.message.replace(OPERATOR_ONLY_CODE_RE, '$1[redacted-code]');
+  const message = truncate(sanitized);
   if (message.trim() === '') return null;
   if (NOISE_RE.test(message)) return null;
 
