@@ -137,6 +137,49 @@ describe('GoogleProvider', () => {
         new Response(new Uint8Array([1]), { status: 200, headers: { 'content-type': 'image/png', 'content-length': String(9 * 1024 * 1024) } }));
       expect(parts.some((p: any) => p.inlineData)).toBe(false);
     });
+
+    it('blocks loopback and RFC1918 private image URLs by default (even without FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS)', async () => {
+      for (const internalUrl of [
+        'http://127.0.0.1:8080/internal.png',
+        'http://localhost:3000/internal.png',
+        'http://10.0.0.5/internal.png',
+        'http://192.168.1.10/internal.png',
+      ]) {
+        const { seen, parts } = await send(internalUrl, png);
+        expect(seen).toEqual([]);
+        expect(parts.some((p: any) => p.inlineData)).toBe(false);
+      }
+    });
+
+    it('blocks a public redirect targeting loopback or private LAN addresses', async () => {
+      const { seen, parts } = await send('http://203.0.113.5/cat.png', (u) =>
+        u.startsWith('http://203.0.113.5') ? redirect('http://127.0.0.1:9000/secret') : png());
+      expect(seen).toEqual(['http://203.0.113.5/cat.png']);
+      expect(parts.some((p: any) => p.inlineData)).toBe(false);
+    });
+
+    it('rejects non-image Content-Type responses (e.g. text/html, application/json) without inlining', async () => {
+      for (const badType of ['text/html; charset=utf-8', 'application/json', 'text/plain', 'image/svg+xml']) {
+        const { parts } = await send('http://203.0.113.5/data', () =>
+          new Response('{"secret":"token"}', { status: 200, headers: { 'content-type': badType } }));
+        expect(parts.some((p: any) => p.inlineData)).toBe(false);
+      }
+    });
+
+    it('aborts streaming chunked responses that exceed MAX_IMAGE_BYTES when Content-Length is absent', async () => {
+      let pulls = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls++;
+          controller.enqueue(new Uint8Array(3 * 1024 * 1024));
+          if (pulls >= 5) controller.close();
+        },
+      });
+      const { parts } = await send('http://203.0.113.5/chunked.png', () =>
+        new Response(stream, { status: 200, headers: { 'content-type': 'image/png' } }));
+      expect(parts.some((p: any) => p.inlineData)).toBe(false);
+      expect(pulls).toBeLessThan(5);
+    });
   });
 
   it('should throw on API error', async () => {

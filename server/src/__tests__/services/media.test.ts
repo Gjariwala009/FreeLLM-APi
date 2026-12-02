@@ -638,6 +638,15 @@ describe('media service', () => {
         expect((fetchMock.mock.calls.find(c => String(c[0]).includes('cdn.example.test'))![1] as RequestInit).redirect).toBe('manual');
       });
 
+      it('does not follow a redirect to loopback or private LAN addresses', async () => {
+        const fetchMock = setup(u => u === 'https://cdn.example.test/video.mp4'
+          ? redirect('http://127.0.0.1:8080/internal.mp4')
+          : new Response('SECRET', { status: 200 }));
+        await expect(runVideoGeneration('Lightricks/LTX-Video-0.9.5', { prompt: 'x' }))
+          .rejects.toThrow(/private address/);
+        expect(downloads(fetchMock)).toEqual(['https://cdn.example.test/video.mp4']);
+      });
+
       it('follows a redirect to another public host', async () => {
         const fetchMock = setup(u => u === 'https://cdn.example.test/video.mp4'
           ? redirect('https://storage.example.test/v.mp4')
