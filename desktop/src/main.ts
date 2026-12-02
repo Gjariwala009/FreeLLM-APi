@@ -9,6 +9,8 @@ import { trayIsInMenuBar } from './tray-visibility.js';
 import { shouldOpenDashboardOnLaunch } from './tray-platform.js';
 import { registerAgentSetup } from './agent-setup.js';
 import { getDashboardWindow, openDashboard } from './window.js';
+import { getPopoverWindow } from './popover.js';
+import { classifyNavigation, isTrustedDashboardSender, isTrustedPopoverSender, type IpcEventLike } from './ipc-guards.js';
 import { todayStats, hourlyRequests, successRateToday } from './stats.js';
 import { normalizeLocale, nativeStrings, type NativeLocale } from './i18n.js';
 import { installGpuRecovery } from './gpu-recovery-host.js';
@@ -52,12 +54,11 @@ if (!app.requestSingleInstanceLock()) {
     : themeChoice;
   // With a 'system' choice the OS can flip appearance while the dashboard
   // window (and its reporting preload) is closed — track it here too.
-  nativeTheme.on('updated', async () => {
+  nativeTheme.on('updated', () => {
     if (themeChoice !== 'system') return;
     const next = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
     if (next === theme) return;
     theme = next;
-    const { getPopoverWindow } = await import('./popover.js');
     getPopoverWindow()?.webContents.send('freeapi:refresh');
   });
   // The dashboard also owns the language (its ⋯-menu selector); the native tray
@@ -82,37 +83,62 @@ if (!app.requestSingleInstanceLock()) {
   // The app lives in the tray; closing the dashboard window must not quit.
   app.on('window-all-closed', () => {});
 
-  // Every window is a view onto the local dashboard, so anything that isn't
-  // the local server belongs in the system browser. Without a window-open
-  // handler, target="_blank" links (e.g. "Get API key" on the Keys page)
-  // spawn a bare child window that inherits our preload and renders blank
-  // (#304) — deny the window and hand the URL to the OS instead. Only
-  // http(s) ever reaches openExternal.
-  const isExternal = (url: string) => {
-    try {
-      const u = new URL(url);
-      return (u.protocol === 'http:' || u.protocol === 'https:') && u.hostname !== '127.0.0.1';
-    } catch {
-      return false;
-    }
-  };
+  // Every window is locked to its exact local origin (`http://127.0.0.1:<port>`
+  // for the dashboard, `file://.../popover.html` for the tray popover) on
+  // window-open, will-navigate, AND will-redirect so a server 3xx redirect or
+  // another port on 127.0.0.1 can never run inside our preload context.
   app.on('web-contents-created', (_event, contents) => {
+    const isPopover = () => contents === getPopoverWindow()?.webContents;
     contents.setWindowOpenHandler(({ url }) => {
-      if (isExternal(url)) shell.openExternal(url);
+      const verdict = classifyNavigation(url, { port: resolvedPort, isPopover: isPopover() });
+      if (verdict.openExternal) void shell.openExternal(url);
       return { action: 'deny' };
     });
-    contents.on('will-navigate', (event, url) => {
-      if (isExternal(url)) {
+    const guardNavigation = (event: { preventDefault(): void }, url: string) => {
+      const verdict = classifyNavigation(url, { port: resolvedPort, isPopover: isPopover() });
+      if (!verdict.allowInWindow) {
         event.preventDefault();
-        shell.openExternal(url);
+        if (verdict.openExternal) void shell.openExternal(url);
       }
-    });
+    };
+    contents.on('will-navigate', guardNavigation);
+    contents.on('will-redirect', guardNavigation);
   });
 
   registerAgentSetup({ port: () => resolvedPort, key: getUnifiedApiKey, dashboard: getDashboardWindow });
 
+  const assertDashboard = (event: IpcEventLike) => {
+    if (!isTrustedDashboardSender(event, getDashboardWindow()?.webContents, resolvedPort)) {
+      throw new Error('Unauthorized IPC sender: local dashboard required.');
+    }
+  };
+  const assertPopover = (event: IpcEventLike) => {
+    if (!isTrustedPopoverSender(event, getPopoverWindow()?.webContents)) {
+      throw new Error('Unauthorized IPC sender: local tray popover required.');
+    }
+  };
+  const assertTrustedWindow = (event: IpcEventLike) => {
+    if (
+      !isTrustedDashboardSender(event, getDashboardWindow()?.webContents, resolvedPort) &&
+      !isTrustedPopoverSender(event, getPopoverWindow()?.webContents)
+    ) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+  };
+
+  // Synchronous preload bootstrap so the session token never rides in OS argv.
+  ipcMain.on('freeapi:bootstrap-session', (event) => {
+    if (!isTrustedDashboardSender(event, getDashboardWindow()?.webContents, resolvedPort)) {
+      event.returnValue = null;
+      return;
+    }
+    sessionToken = sessionToken || ensureSessionToken();
+    event.returnValue = sessionToken;
+  });
+
   // ── popover IPC ──────────────────────────────────────────────────────────
-  ipcMain.handle('freeapi:snapshot', () => {
+  ipcMain.handle('freeapi:snapshot', (event) => {
+    assertPopover(event);
     const s = todayStats();
     return {
       port: resolvedPort,
@@ -130,7 +156,8 @@ if (!app.requestSingleInstanceLock()) {
       strings: nativeStrings(locale),
     };
   });
-  ipcMain.on('freeapi:theme-changed', async (_e, raw: unknown) => {
+  ipcMain.on('freeapi:theme-changed', (event, raw: unknown) => {
+    if (!isTrustedDashboardSender(event, getDashboardWindow()?.webContents, resolvedPort)) return;
     // Older preloads sent the bare resolved string; current ones send
     // { resolved, choice } so a 'system' choice can reach nativeTheme.
     const payload = typeof raw === 'string' ? { resolved: raw } : (raw ?? {}) as { resolved?: unknown; choice?: unknown };
@@ -144,37 +171,66 @@ if (!app.requestSingleInstanceLock()) {
     // Flips the vibrancy materials (popover glass + dashboard backdrop);
     // 'system' delegates to the OS appearance.
     nativeTheme.themeSource = themeChoice;
-    const { getPopoverWindow } = await import('./popover.js');
     getPopoverWindow()?.webContents.send('freeapi:refresh');
   });
-  ipcMain.on('freeapi:locale-changed', async (_e, raw: string) => {
+  ipcMain.on('freeapi:locale-changed', (event, raw: string) => {
+    if (!isTrustedDashboardSender(event, getDashboardWindow()?.webContents, resolvedPort)) return;
     const next = normalizeLocale(raw);
     if (next === locale) return;
     locale = next;
     saveConfig({ ...loadConfig(), locale });
     refreshTrayLocale(locale);
     // Re-label the popover if it's open (snapshot now carries the new strings).
-    const { getPopoverWindow } = await import('./popover.js');
     getPopoverWindow()?.webContents.send('freeapi:refresh');
   });
-  ipcMain.handle('freeapi:open-dashboard', () => openDashboard(resolvedPort, sessionToken));
-  ipcMain.handle('freeapi:copy-base-url', (_e, kind: unknown) =>
-    clipboard.writeText(gatewayBaseUrl(resolvedPort, parseBaseUrlKind(kind))));
-  ipcMain.handle('freeapi:copy-api-key', () => clipboard.writeText(getUnifiedApiKey()));
-  ipcMain.handle('freeapi:get-login-item', () => app.getLoginItemSettings().openAtLogin);
-  ipcMain.handle('freeapi:set-login-item', (_e, open: boolean) => app.setLoginItemSettings({ openAtLogin: open }));
-  ipcMain.handle('freeapi:quit', () => app.quit());
+  ipcMain.handle('freeapi:open-dashboard', (event) => {
+    assertPopover(event);
+    openDashboard(resolvedPort, sessionToken);
+  });
+  ipcMain.handle('freeapi:copy-base-url', (event, kind: unknown) => {
+    assertPopover(event);
+    clipboard.writeText(gatewayBaseUrl(resolvedPort, parseBaseUrlKind(kind)));
+  });
+  ipcMain.handle('freeapi:copy-api-key', (event) => {
+    assertPopover(event);
+    clipboard.writeText(getUnifiedApiKey());
+  });
+  ipcMain.handle('freeapi:get-login-item', (event) => {
+    assertTrustedWindow(event);
+    return app.getLoginItemSettings().openAtLogin;
+  });
+  ipcMain.handle('freeapi:set-login-item', (event, open: boolean) => {
+    assertTrustedWindow(event);
+    app.setLoginItemSettings({ openAtLogin: Boolean(open) });
+  });
+  ipcMain.handle('freeapi:quit', (event) => {
+    assertPopover(event);
+    app.quit();
+  });
   // Dashboard → the in-app updater (preload __FREEAPI_UPDATER__). Each call
   // returns the new state; progress arrives as 'freeapi:update-state' events.
-  ipcMain.handle('freeapi:update-state', () => getUpdateState());
-  ipcMain.handle('freeapi:update-check', () => checkForUpdates());
-  ipcMain.handle('freeapi:update-download', () => downloadUpdate());
-  ipcMain.handle('freeapi:update-install', () => installUpdate());
+  ipcMain.handle('freeapi:update-state', (event) => {
+    assertDashboard(event);
+    return getUpdateState();
+  });
+  ipcMain.handle('freeapi:update-check', (event) => {
+    assertDashboard(event);
+    return checkForUpdates();
+  });
+  ipcMain.handle('freeapi:update-download', (event) => {
+    assertDashboard(event);
+    return downloadUpdate();
+  });
+  ipcMain.handle('freeapi:update-install', (event) => {
+    assertDashboard(event);
+    return installUpdate();
+  });
   // Dashboard → a fresh session for the hidden machine account (preload
   // __FREEAPI_SESSION__). The window never shows a login form: its account has
   // a random password nobody knows, so when the boot-time session is gone the
   // only sane answer is a new one. Later windows reuse it too.
-  ipcMain.handle('freeapi:session-token', () => {
+  ipcMain.handle('freeapi:session-token', (event) => {
+    assertDashboard(event);
     sessionToken = ensureSessionToken();
     return sessionToken;
   });
