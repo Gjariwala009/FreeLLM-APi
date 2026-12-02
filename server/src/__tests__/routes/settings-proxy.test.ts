@@ -3,7 +3,7 @@ import type { Express } from 'express';
 import { createApp } from '../../app.js';
 import { getSetting, initDb } from '../../db/index.js';
 import { mintDashboardToken } from '../helpers/auth.js';
-import { applyFetchRelayToken, applyProxyMode, applyProxyUrl } from '../../lib/proxy.js';
+import { applyFetchRelayToken, applyProxyMode, applyProxyUrl, getProxyUrl } from '../../lib/proxy.js';
 
 // #838 falls back to the OS-wide proxy (scutil/reg/gsettings) when nothing is
 // configured in the DB or the env, so on a machine whose system proxy is set
@@ -71,11 +71,26 @@ describe('PUT /api/settings/proxy scheme validation', () => {
     });
   }
 
-  it('accepts socks5h with credentials', async () => {
-    const proxyUrl = 'socks5h://user:pass@127.0.0.1:1080';
+  it('accepts socks5h with credentials, masks the password in API responses, and encrypts at rest', async () => {
+    const proxyUrl = 'socks5h://user:secretpass@127.0.0.1:1080';
     const { status, body } = await request(app, 'PUT', '/api/settings/proxy', { proxyUrl }, token);
     expect(status).toBe(200);
-    expect(body.proxyUrl).toBe(proxyUrl);
+    expect(body.proxyUrl).toBe('socks5h://user:***@127.0.0.1:1080');
+    expect(getProxyUrl()).toBe(proxyUrl);
+
+    const stored = getSetting('proxy_url') ?? '';
+    expect(stored).not.toContain('secretpass');
+    expect(stored).not.toContain('socks5h');
+
+    const getRes = await request(app, 'GET', '/api/settings/proxy', undefined, token);
+    expect(getRes.body.proxyUrl).toBe('socks5h://user:***@127.0.0.1:1080');
+
+    // Submitting back the masked value preserves the real password instead of saving '***'.
+    const reSave = await request(app, 'PUT', '/api/settings/proxy', {
+      proxyUrl: 'socks5h://user:***@127.0.0.1:1080',
+    }, token);
+    expect(reSave.status).toBe(200);
+    expect(getProxyUrl()).toBe(proxyUrl);
   });
 
   it('rejects an unsupported scheme', async () => {
