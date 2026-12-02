@@ -10,7 +10,7 @@ import { OpenAICompatProvider, isAnonymousCredential } from '../providers/openai
 import { getSyncState } from '../services/catalog-sync.js';
 import { encrypt, decrypt, maskKey } from '../lib/crypto.js';
 import { parseKeysFromFile, stripJsoncComments, stripTrailingCommas } from '../lib/key-parser.js';
-import { assessProviderUrl } from '../lib/url-guard.js';
+import { assessProviderUrl, assessProxyUrl } from '../lib/url-guard.js';
 import { budgetInputSchema } from '../lib/budget-input.js';
 import {
   verifyCredentials,
@@ -838,11 +838,18 @@ keysRouter.post('/keyless-available/dismiss', (_req: Request, res: Response) => 
 });
 
 // Add a key
-keysRouter.post('/', (req: Request, res: Response) => {
+keysRouter.post('/', async (req: Request, res: Response) => {
   const parsed = addKeySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: { message: parsed.error.issues.map(e => e.message).join(', ') } });
     return;
+  }
+  if (parsed.data.proxyUrl?.trim()) {
+    const verdict = await assessProxyUrl(parsed.data.proxyUrl, { allowUnresolved: true });
+    if (!verdict.allowed) {
+      res.status(400).json({ error: { message: `Proxy URL blocked: ${verdict.reason}` } });
+      return;
+    }
   }
 
   const { platform } = parsed.data;
@@ -1987,7 +1994,7 @@ keysRouter.patch('/platform/:platform', (req: Request, res: Response) => {
 });
 
 // Update key (toggle enable/disable or edit label)
-keysRouter.patch('/:id', (req: Request, res: Response) => {
+keysRouter.patch('/:id', async (req: Request, res: Response) => {
   const id = parseInt(req.params.id as string, 10);
   if (isNaN(id)) {
     res.status(400).json({ error: { message: 'Invalid key ID' } });
@@ -1998,6 +2005,13 @@ keysRouter.patch('/:id', (req: Request, res: Response) => {
   if (!parsed.success) {
     res.status(400).json({ error: { message: parsed.error.issues.map(e => e.message).join(', ') } });
     return;
+  }
+  if (parsed.data.proxyUrl?.trim()) {
+    const verdict = await assessProxyUrl(parsed.data.proxyUrl, { allowUnresolved: true });
+    if (!verdict.allowed) {
+      res.status(400).json({ error: { message: `Proxy URL blocked: ${verdict.reason}` } });
+      return;
+    }
   }
 
   const { enabled, label, modelScope, proxyUrl, key, monthlyRequestCap, monthlyTokenCap, groupLabel } = parsed.data;
