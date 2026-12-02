@@ -409,11 +409,32 @@ function enforceRelayUrlPolicy(): void {
  * Safe to call more than once; it is idempotent.
  */
 export function restoreProxySettings(): void {
-  applyProxyUrl(getSetting('proxy_url') ?? '');
+  applyProxyUrl(decodeProxyUrl(getSetting('proxy_url') ?? ''));
   applyProxyMode(getSetting('proxy_mode') ?? 'forward');
   applyFetchRelayToken(decodeFetchRelayToken(getSetting('fetch_relay_token') ?? ''));
   applyProxyEnabled(getSetting('proxy_enabled') !== '0'); // default: enabled
   applyProxyBypass(getSetting('proxy_bypass') ?? '');
+}
+
+/** Encrypt the dashboard-saved global proxy URL at rest (credentials, secret
+ *  relay paths/queries). Legacy plaintext rows still decode transparently. */
+export function encodeProxyUrl(value: string): string {
+  const trimmed = value.trim();
+  return trimmed ? JSON.stringify(encrypt(trimmed)) : '';
+}
+
+export function decodeProxyUrl(value: string): string {
+  if (!value) return '';
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('{')) return value;
+  try {
+    const parsed = JSON.parse(trimmed) as { encrypted?: string; iv?: string; authTag?: string };
+    if (!parsed.encrypted || !parsed.iv || !parsed.authTag) return '';
+    return decrypt(parsed.encrypted, parsed.iv, parsed.authTag);
+  } catch {
+    console.warn('[proxy] Saved proxy URL could not be decrypted; configure it again.');
+    return '';
+  }
 }
 
 export function getProxyUrl(): string {

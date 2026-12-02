@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { getUnifiedApiKey, regenerateUnifiedKey, getSetting, setSetting, getDb } from '../db/index.js';
-import { applyProxyUrl, applyProxyMode, applyProxyEnabled, applyProxyBypass, applyFetchRelayToken, encodeFetchRelayToken, isProxyActive, getProxyUrl, getProxyMode, getFetchRelayToken, isProxyEnabled, getProxyBypassPlatforms, probeProxyUrl, fetchRelayUrlError, DEFAULT_PROXY_PROBE_TARGET, PROXY_MODES, PROXY_SCHEMES } from '../lib/proxy.js';
+import { applyProxyUrl, applyProxyMode, applyProxyEnabled, applyProxyBypass, applyFetchRelayToken, encodeFetchRelayToken, encodeProxyUrl, isProxyActive, getProxyUrl, getProxyMode, getFetchRelayToken, isProxyEnabled, getProxyBypassPlatforms, probeProxyUrl, fetchRelayUrlError, DEFAULT_PROXY_PROBE_TARGET, PROXY_MODES, PROXY_SCHEMES } from '../lib/proxy.js';
+import { maskProxyUrl } from '../lib/key-proxy.js';
 import { assessProxyUrl } from '../lib/url-guard.js';
 import { getProvider } from '../providers/index.js';
 import type { Platform } from '@freellmapi/shared/types.js';
@@ -543,7 +544,7 @@ settingsRouter.post('/api-key/regenerate', (_req: Request, res: Response) => {
 // Get the proxy settings
 settingsRouter.get('/proxy', (_req: Request, res: Response) => {
   res.json({
-    proxyUrl: getProxyUrl(),
+    proxyUrl: maskProxyUrl(getProxyUrl()),
     proxyMode: getProxyMode(),
     fetchRelayTokenConfigured: Boolean(getFetchRelayToken()),
     enabled: isProxyEnabled(),
@@ -551,6 +552,16 @@ settingsRouter.get('/proxy', (_req: Request, res: Response) => {
     active: isProxyActive(),
   });
 });
+
+/** If the client submits back the exact masked string GET /api/settings/proxy
+ *  returned (e.g. changing mode or probing without re-typing `user:pass@`),
+ *  resolve it back to the saved unmasked proxy URL so `***` is never saved. */
+function resolveSubmittedProxyUrl(raw: string): string {
+  const trimmed = raw.trim();
+  const current = getProxyUrl();
+  if (current && trimmed === maskProxyUrl(current)) return current;
+  return trimmed;
+}
 
 // A forward proxy only tunnels the TLS session, so plain http to the proxy is
 // fine. A relay is the opposite: the provider API key and the relay token ride
@@ -603,9 +614,11 @@ settingsRouter.put('/proxy', async (req: Request, res: Response) => {
   // touches neither proxyUrl nor proxyMode — the enabled switch, the
   // per-platform bypass list — must not 400 on an ambient ALL_PROXY value the
   // dashboard never set and cannot fix (getProxyUrl may return exactly that).
-  if (typeof proxyUrl === 'string' || proxyMode !== undefined) {
+  const submittedUrl = typeof proxyUrl === 'string' ? resolveSubmittedProxyUrl(proxyUrl) : undefined;
+
+  if (submittedUrl !== undefined || proxyMode !== undefined) {
     const nextMode = proxyMode ?? getProxyMode();
-    const nextUrl = typeof proxyUrl === 'string' ? proxyUrl.trim() : getProxyUrl();
+    const nextUrl = submittedUrl !== undefined ? submittedUrl : getProxyUrl();
     const urlError = proxyUrlError(nextUrl, nextMode);
     if (urlError) {
       res.status(400).json({ error: { message: urlError, type: 'invalid_request_error' } });
@@ -621,10 +634,9 @@ settingsRouter.put('/proxy', async (req: Request, res: Response) => {
   }
 
   // --- proxyUrl ---
-  if (typeof proxyUrl === 'string') {
-    const trimmed = proxyUrl.trim();
-    setSetting('proxy_url', trimmed);
-    applyProxyUrl(trimmed);
+  if (submittedUrl !== undefined) {
+    setSetting('proxy_url', encodeProxyUrl(submittedUrl));
+    applyProxyUrl(submittedUrl);
   }
 
   // --- proxyMode ---
@@ -656,7 +668,7 @@ settingsRouter.put('/proxy', async (req: Request, res: Response) => {
   }
 
   res.json({
-    proxyUrl: getProxyUrl(),
+    proxyUrl: maskProxyUrl(getProxyUrl()),
     proxyMode: getProxyMode(),
     fetchRelayTokenConfigured: Boolean(getFetchRelayToken()),
     enabled: isProxyEnabled(),
@@ -719,7 +731,7 @@ settingsRouter.post('/proxy/test', async (req: Request, res: Response) => {
     return;
   }
   const mode = proxyMode ?? getProxyMode();
-  const trimmedDraft = (proxyUrl ?? '').trim();
+  const trimmedDraft = typeof proxyUrl === 'string' ? resolveSubmittedProxyUrl(proxyUrl) : '';
   const url = trimmedDraft || getProxyUrl();
   const urlError = proxyUrlError(url, mode);
   if (urlError) {
@@ -739,7 +751,7 @@ settingsRouter.post('/proxy/test', async (req: Request, res: Response) => {
   const effectiveRelayToken = typeof fetchRelayToken === 'string' && fetchRelayToken.trim()
     ? fetchRelayToken.trim()
     : (canReuseStoredToken ? getFetchRelayToken() : '');
-  const result = await probeProxyUrl(proxyUrl, {
+  const result = await probeProxyUrl(trimmedDraft || undefined, {
     targetUrl: proxyProbeTarget(),
     mode,
     relayToken: effectiveRelayToken,

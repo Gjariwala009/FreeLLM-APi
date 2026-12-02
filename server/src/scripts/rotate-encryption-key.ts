@@ -115,6 +115,7 @@ interface SettingGroup {
   table: 'settings';
   settingKey: string;
   label: string;
+  allowPlaintextUpgrade?: boolean;
 }
 
 type EncryptionGroup = ColumnGroup | SettingGroup;
@@ -123,12 +124,13 @@ type EncryptionGroup = ColumnGroup | SettingGroup;
 // call sites in server/src/lib/crypto.ts consumers: api_keys (keys.ts,
 // custom-endpoint.ts, declarative-config.ts), api_keys proxy columns
 // (lib/key-proxy.ts), client_profiles (routes/client-profiles.ts) and the
-// settings blob (lib/proxy.ts).
+// settings blobs (lib/proxy.ts).
 const ENCRYPTION_GROUPS: EncryptionGroup[] = [
   { kind: 'columns', table: 'api_keys', idColumn: 'id', encrypted: 'encrypted_key', iv: 'iv', authTag: 'auth_tag', label: 'api key' },
   { kind: 'columns', table: 'api_keys', idColumn: 'id', encrypted: 'proxy_encrypted', iv: 'proxy_iv', authTag: 'proxy_auth_tag', label: 'per-key proxy override' },
   { kind: 'columns', table: 'client_profiles', idColumn: 'id', encrypted: 'encrypted_key', iv: 'iv', authTag: 'auth_tag', label: 'client-profile credential' },
   { kind: 'setting', table: 'settings', settingKey: 'fetch_relay_token', label: 'fetch relay token' },
+  { kind: 'setting', table: 'settings', settingKey: 'proxy_url', label: 'global proxy URL', allowPlaintextUpgrade: true },
 ];
 
 interface RowToRotate {
@@ -210,6 +212,11 @@ export function rotateSecrets(
     const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(group.settingKey) as { value: string } | undefined;
     // An unset or cleared setting stores '' rather than a blob — nothing to do.
     if (!row || !row.value) continue;
+
+    if (group.allowPlaintextUpgrade && !row.value.trim().startsWith('{')) {
+      rowsToRotate.push({ group, id: group.settingKey, plaintext: row.value, reEncrypted: encryptWith(newKey, row.value) });
+      continue;
+    }
 
     let parsed: { encrypted?: string; iv?: string; authTag?: string };
     try {
