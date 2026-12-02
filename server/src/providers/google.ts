@@ -357,23 +357,70 @@ function extractImageUrl(block: unknown): string | undefined {
 
 const MAX_IMAGE_REDIRECTS = 3;
 const IMAGE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const ALLOWED_REMOTE_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/heif',
+  'image/bmp',
+  'image/avif',
+]);
 
-// Fetch a caller-supplied image URL with the same address policy custom
-// providers get (#1881): every hop, the first URL and each redirect target, is
-// classified before it is requested, so an image URL (or a public host that
-// redirects) cannot reach cloud metadata or link-local addresses, or private
-// ones when FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS is set. Redirects are followed
-// by hand for that reason, a few hops at most, since image hosts and CDNs often
-// redirect. Returns null when blocked or failed.
+function allowPrivateImageUrls(): boolean {
+  return /^(1|true|yes)$/i.test(process.env.FREEAPI_ALLOW_PRIVATE_IMAGE_URLS ?? '');
+}
+
+function sniffImageMime(buf: Buffer): string | null {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a')) return 'image/gif';
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) return 'image/bmp';
+  return null;
+}
+
+async function readBodyCapped(res: Response, maxBytes: number): Promise<Buffer | null> {
+  if (!res.body) return null;
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return total > 0 ? Buffer.concat(chunks, total) : null;
+}
+
+// Fetch a caller-supplied image URL with strict SSRF protection (#1881): every
+// hop, the first URL and each redirect target, is classified before it is
+// requested. Unlike admin-configured custom providers, image_url comes from an
+// untrusted /v1 inference caller (including profile keys and URL tokens), so
+// loopback and private LAN ranges are blocked by default unless the operator
+// explicitly opts in via FREEAPI_ALLOW_PRIVATE_IMAGE_URLS=true.
 async function fetchImageChecked(rawUrl: string): Promise<Response | null> {
   let url = rawUrl;
   const signal = AbortSignal.timeout(30_000);
+  const blockPrivate = !allowPrivateImageUrls();
   for (let hop = 0; hop <= MAX_IMAGE_REDIRECTS; hop++) {
-    if (!(await assessProviderUrl(url)).allowed) return null;
+    if (!(await assessProviderUrl(url, { blockPrivate })).allowed) return null;
     // 30s cap so a stalled image host cannot hang the whole request;
     // classified as `image` for triage.
     const res = await proxyFetch(url, { signal, redirect: 'manual' }, 'google', 'image', 30_000);
     if (!IMAGE_REDIRECT_STATUSES.has(res.status)) return res;
+    await res.body?.cancel().catch(() => {});
     const location = res.headers.get('location');
     if (!location) return null;
     try {
@@ -388,7 +435,7 @@ async function fetchImageChecked(rawUrl: string): Promise<Response | null> {
 // Convert an image URL to a Gemini inlineData part. Handles base64 `data:` URLs
 // directly; for `http(s)` URLs we fetch and inline because the Gemini API does
 // not fetch external URLs itself. The fetch goes through fetchImageChecked
-// above, and the size is capped. Returns null (part skipped) on any failure.
+// above, verifies an image MIME type, and streams with a hard byte cap.
 async function imageUrlToInlineData(url: string): Promise<{ mimeType: string; data: string } | null> {
   const dataMatch = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(url);
   if (dataMatch) {
@@ -403,12 +450,25 @@ async function imageUrlToInlineData(url: string): Promise<{ mimeType: string; da
   if (/^https?:\/\//i.test(url)) {
     try {
       const res = await fetchImageChecked(url);
-      if (!res || !res.ok) return null;
+      if (!res || !res.ok) {
+        await res?.body?.cancel().catch(() => {});
+        return null;
+      }
       const declared = Number(res.headers.get('content-length'));
-      if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) return null;
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length === 0 || buf.length > MAX_IMAGE_BYTES) return null;
-      const mimeType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'image/jpeg';
+      if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const rawMime = res.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? '';
+      const headerMissingOrBinary = rawMime === '' || rawMime === 'application/octet-stream';
+      if (!headerMissingOrBinary && !ALLOWED_REMOTE_IMAGE_MIMES.has(rawMime)) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const buf = await readBodyCapped(res, MAX_IMAGE_BYTES);
+      if (!buf) return null;
+      const mimeType: string | null = headerMissingOrBinary ? sniffImageMime(buf) : (rawMime === 'image/jpg' ? 'image/jpeg' : rawMime);
+      if (!mimeType) return null;
       return { mimeType, data: buf.toString('base64') };
     } catch {
       return null;

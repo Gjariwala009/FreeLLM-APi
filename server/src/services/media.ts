@@ -321,7 +321,9 @@ async function downloadCheckedMedia(
 ): Promise<{ body: Buffer; contentType: string | null }> {
   let url = rawUrl;
   for (let hop = 0; ; hop++) {
-    const verdict = await assessProviderUrl(url);
+    const verdict = await assessProviderUrl(url, {
+      blockPrivate: platform !== 'custom' ? true : undefined,
+    });
     if (!verdict.allowed) {
       throw new MediaError(`${platform} returned an unusable ${modality} URL: ${verdict.reason}`, 502);
     }
