@@ -14,6 +14,8 @@ import {
   ringSnapshot,
 } from '../../lib/server-logs.js';
 import { installLogRedaction } from '../../lib/log-redaction.js';
+import { generateResetCode, clearResetCode } from '../../lib/reset-code.js';
+import { generateSetupCode, clearSetupCode } from '../../lib/setup-code.js';
 import { getServerLogRetentionConfig, pruneServerLogs } from '../../services/request-retention.js';
 
 // The dashboard's server-log viewer: capture, storage, the query surface and
@@ -456,5 +458,56 @@ describe('server log viewer', () => {
   it('clearLogs is safe with no rows to clear', () => {
     clearLogs();
     expect(ringSnapshot()).toEqual([]);
+  });
+
+  describe('operator-only one-time codes never leak through /api/logs', () => {
+    let restore: (() => void) | null = null;
+
+    afterEach(() => {
+      restore?.();
+      restore = null;
+      clearResetCode();
+      clearSetupCode();
+    });
+
+    it('redacts password-reset and first-run setup codes in /api/logs while preserving stdout', async () => {
+      const stdoutLines: string[] = [];
+      const origLog = console.log;
+      console.log = (...args: unknown[]) => {
+        stdoutLines.push(args.map(String).join(' '));
+      };
+
+      try {
+        restore = installLogRedaction();
+        const resetCode = generateResetCode('owner@example.com');
+        const setupCode = generateSetupCode();
+
+        restore();
+        restore = null;
+        console.log = origLog;
+
+        // Terminal stdout still gets the real codes so the host operator can read them.
+        const terminalOutput = stdoutLines.join('\n');
+        expect(terminalOutput).toContain(`Password-reset code: ${resetCode}`);
+        expect(terminalOutput).toContain(`First-run setup code: ${setupCode}`);
+
+        // Neither the in-memory ring nor GET /api/logs may contain the raw codes.
+        const snapshotText = JSON.stringify(ringSnapshot());
+        expect(snapshotText).not.toContain(resetCode);
+        expect(snapshotText).not.toContain(setupCode);
+        expect(snapshotText).toContain('Password-reset code: [redacted-code]');
+        expect(snapshotText).toContain('First-run setup code: [redacted-code]');
+
+        const { status, body } = await fetchLogs();
+        expect(status).toBe(200);
+        const apiText = JSON.stringify(body);
+        expect(apiText).not.toContain(resetCode);
+        expect(apiText).not.toContain(setupCode);
+        expect(apiText).toContain('Password-reset code: [redacted-code]');
+      } finally {
+        restore?.();
+        console.log = origLog;
+      }
+    });
   });
 });
