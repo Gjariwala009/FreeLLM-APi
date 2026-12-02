@@ -78,7 +78,7 @@ function httpError(message: string, status: number): Error {
 // log the current operator out mid-restore). `settings` is deliberately NOT
 // here: routing strategy, the unified key and the proxy config are exactly
 // what an operator expects a backup to bring back.
-const EXCLUDED_TABLES = new Set(['users', 'sessions', 'url_tokens']);
+const EXCLUDED_TABLES = new Set(['users', 'sessions', 'url_tokens', 'user_oidc_identities']);
 
 /** `backups` is the on-disk backup index itself; dumping and restoring it
  *  would wipe the metadata that tracks the files. `migrations` is the schema
@@ -128,6 +128,16 @@ function isInside(root: string, target: string): boolean {
  *  there. Both the lexical path and — once the directory exists — its real
  *  path are checked, so a symlink planted inside the data directory does not
  *  widen the hole. */
+function nearestExistingAncestor(target: string): string {
+  let current = path.resolve(target);
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return current;
+}
+
 export function resolveBackupDir(db: Db, override?: string): string {
   const root = dataDir(db);
   const trimmed = override?.trim() ?? '';
@@ -136,8 +146,24 @@ export function resolveBackupDir(db: Db, override?: string): string {
     throw httpError(`backupPath must stay inside the database directory (${root})`, 400);
   }
 
+  // Verify the nearest existing ancestor BEFORE creating directories or
+  // altering permissions so a symlink inside root cannot redirect mkdir/chmod.
+  try {
+    if (fs.existsSync(root)) {
+      const realRoot = fs.realpathSync(root);
+      const ancestor = nearestExistingAncestor(dir);
+      if (isInside(root, ancestor)) {
+        const realAncestor = fs.realpathSync(ancestor);
+        if (!isInside(realRoot, realAncestor)) {
+          throw httpError(`backupPath resolves outside the database directory (${realRoot})`, 400);
+        }
+      }
+    }
+  } catch (err) {
+    if ((err as { status?: number }).status === 400) throw err;
+  }
+
   fs.mkdirSync(dir, { recursive: true });
-  restrictDirToOwner(dir);
 
   try {
     const realRoot = fs.realpathSync(root);
@@ -145,9 +171,12 @@ export function resolveBackupDir(db: Db, override?: string): string {
     if (!isInside(realRoot, realDir)) {
       throw httpError(`backupPath resolves outside the database directory (${realRoot})`, 400);
     }
+    if (realDir !== realRoot) {
+      restrictDirToOwner(realDir);
+    }
   } catch (err) {
     if ((err as { status?: number }).status === 400) throw err;
-    // realpath is best-effort hardening; the lexical check above already ran.
+    if (dir !== root) restrictDirToOwner(dir);
   }
 
   return dir;
@@ -441,6 +470,18 @@ function backupFilePath(db: Db, row: BackupRow): string {
   if (!isInside(root, candidate)) {
     throw httpError('Backup file lies outside the database directory', 400);
   }
+  try {
+    if (fs.existsSync(candidate)) {
+      if (fs.lstatSync(candidate).isSymbolicLink()) {
+        throw httpError('Backup file must not be a symbolic link', 400);
+      }
+      if (fs.existsSync(root) && !isInside(fs.realpathSync(root), fs.realpathSync(candidate))) {
+        throw httpError('Backup file resolves outside the database directory', 400);
+      }
+    }
+  } catch (err) {
+    if ((err as { status?: number }).status === 400) throw err;
+  }
   return candidate;
 }
 
@@ -471,19 +512,32 @@ export function deleteBackup(db: Db, id: number): void {
  *  blanked (`withoutLiterals`): a saved chat that says "update users" is row
  *  data, not a statement. */
 const EXCLUDED_STATEMENT_RE = new RegExp(
-  `\\b(?:INSERT(?:\\s+OR\\s+\\w+)?\\s+INTO|REPLACE\\s+INTO|DELETE\\s+FROM|UPDATE(?:\\s+OR\\s+\\w+)?|DROP\\s+TABLE)` +
+  `\\b(?:INSERT(?:\\s+OR\\s+\\w+)?\\s+INTO|REPLACE\\s+INTO|DELETE\\s+FROM|UPDATE(?:\\s+OR\\s+\\w+)?|DROP\\s+TABLE(?:\\s+IF\\s+EXISTS)?|ALTER\\s+TABLE|CREATE\\s+TABLE(?:\\s+IF\\s+NOT\\s+EXISTS)?)` +
     `\\s+(?:"?main"?\\s*\\.\\s*)?"?(?:${[...EXCLUDED_TABLES].join('|')})"?\\b`,
   'i',
 );
 
+/** Dumps written by sqliteDump() emit ONLY these three statement forms (on bare
+ *  table names, never schema-qualified). Requiring every semicolon-delimited
+ *  statement to match this allowlist blocks COMMIT/BEGIN transaction breakouts,
+ *  ATTACH DATABASE file writes, PRAGMA mutations, Triggers, Views, and ALTER/DROP. */
+const ALLOWED_RESTORE_STATEMENT_RE =
+  /^(?:CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS|DELETE\s+FROM|INSERT\s+INTO)\s+"?[A-Za-z_][A-Za-z0-9_]*"?(?:\s|\(|$)/i;
+
 /** The dump with every single-quoted SQL literal (text, and the X'..' blob
- *  form) blanked and every comment removed, leaving only statements and
- *  identifiers. One left-to-right scan, like SQLite's tokenizer: a quote inside
- *  a comment ("-- the owner's key") or inside a "quoted identifier" must not
- *  open a literal that would hide the statements after it. */
+ *  form) blanked, every comment removed, and SQLite bracket/backtick quoted
+ *  identifiers normalised to double-quoted identifiers so [users] or `users`
+ *  cannot evade EXCLUDED_STATEMENT_RE. Semicolons inside quoted identifiers are
+ *  neutralised so splitting on `;` yields exact statement boundaries. */
 function withoutLiterals(sql: string): string {
-  return sql.replace(/"(?:[^"]|"")*"|'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\//g,
-    (token) => (token[0] === '"' ? token : token[0] === "'" ? "''" : ' '));
+  return sql.replace(/"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\//g,
+    (token) => {
+      if (token[0] === '"') return token.replace(/;/g, '_');
+      if (token[0] === '`') return `"${token.slice(1, -1).replace(/``/g, '"').replace(/;/g, '_')}"`;
+      if (token[0] === '[') return `"${token.slice(1, -1).replace(/;/g, '_')}"`;
+      if (token[0] === "'") return "''";
+      return ' ';
+    });
 }
 
 export interface RestoreResult {
@@ -531,10 +585,18 @@ export function restoreBackup(db: Db, id: number): RestoreResult {
     );
   }
 
+  const strippedSql = withoutLiterals(sql);
   const offending = header.tables.find(isExcludedTable);
-  if (offending || EXCLUDED_STATEMENT_RE.test(withoutLiterals(sql))) {
+  if (offending || EXCLUDED_STATEMENT_RE.test(strippedSql)) {
     throw httpError(
       `This backup writes to ${offending ?? 'an account or session table'}, which backups never include. Refusing to restore it.`,
+      400,
+    );
+  }
+  const statements = strippedSql.split(';').map(s => s.trim()).filter(Boolean);
+  if (statements.some(stmt => !ALLOWED_RESTORE_STATEMENT_RE.test(stmt))) {
+    throw httpError(
+      'This backup contains disallowed DDL, PRAGMA, transaction-control, or ATTACH statements. Refusing to restore it.',
       400,
     );
   }

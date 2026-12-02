@@ -145,9 +145,9 @@ describe('Backups API', () => {
     expect(items.find(item => item.id === backup.id)?.source).toBe('pre-update');
   });
 
-  it('never dumps the accounts, sessions or URL-token tables', async () => {
+  it('never dumps the accounts, sessions, OIDC identities or URL-token tables', async () => {
     const tables = await request(app, 'GET', '/api/backups/tables');
-    for (const excluded of ['users', 'sessions', 'url_tokens']) {
+    for (const excluded of ['users', 'sessions', 'url_tokens', 'user_oidc_identities']) {
       expect(tables.body.tables).not.toContain(excluded);
     }
 
@@ -231,13 +231,17 @@ describe('Backups API', () => {
     expect((getDb().prepare('SELECT COUNT(*) AS n FROM users').get() as { n: number }).n).toBeGreaterThan(0);
   });
 
-  it('refuses the INSERT OR REPLACE, REPLACE INTO and main.users spellings too', () => {
+  it('refuses the INSERT OR REPLACE, REPLACE INTO, bracket/backtick, OIDC, and transaction-breakout spellings too', () => {
     const db = getDb();
     for (const statement of [
       'INSERT OR REPLACE INTO users (id) VALUES (1);',
       'REPLACE INTO "users" (id) VALUES (1);',
       'UPDATE OR IGNORE main.users SET email = NULL;',
       'DELETE FROM "main"."sessions";',
+      'DELETE FROM [users];',
+      'UPDATE `sessions` SET expires_at_ms = 0;',
+      'DELETE FROM "user_oidc_identities";',
+      'DROP TABLE IF EXISTS users;',
       // An apostrophe in a comment must not open a "literal" that hides the
       // statement after it from the check.
       "-- the owner's note\nDELETE FROM \"users\";\nINSERT INTO \"settings\" (key, value) VALUES ('x', 'y');",
@@ -246,6 +250,17 @@ describe('Backups API', () => {
       const file = dumpPath(created.id);
       fs.writeFileSync(file, `${fs.readFileSync(file, 'utf8')}${statement}\n`, 'utf8');
       expect(() => restoreBackup(db, created.id), statement).toThrow(/backups never include/);
+    }
+
+    for (const breakout of [
+      "COMMIT; ATTACH DATABASE ':memory:' AS ext; BEGIN;",
+      'PRAGMA writable_schema = ON;',
+      'ALTER TABLE models ADD COLUMN evil TEXT;',
+    ]) {
+      const created = createBackup(db);
+      const file = dumpPath(created.id);
+      fs.writeFileSync(file, `${fs.readFileSync(file, 'utf8')}${breakout}\n`, 'utf8');
+      expect(() => restoreBackup(db, created.id), breakout).toThrow(/Refusing to restore/);
     }
   });
 
